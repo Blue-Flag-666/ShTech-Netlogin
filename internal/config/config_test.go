@@ -70,3 +70,27 @@ func TestEnsurePreservesExistingConfig(t *testing.T) {
 		t.Fatalf("existing config changed to %q", got)
 	}
 }
+
+func TestNetworkSelectionOverridesAsPair(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"ip":"10.1.2.3","interface":"wan1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SHTU_IP", " 10.1.2.4 ")
+	t.Setenv("SHTU_INTERFACE", "")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.IPAddress != "10.1.2.4" || cfg.Interface != "" {
+		t.Fatalf("environment override = %q, %q", cfg.IPAddress, cfg.Interface)
+	}
+	cfg.OverrideNetwork("", "wan2")
+	if cfg.IPAddress != "" || cfg.Interface != "wan2" {
+		t.Fatalf("interface override = %q, %q", cfg.IPAddress, cfg.Interface)
+	}
+	cfg.OverrideNetwork("10.1.2.5", "wan3")
+	if cfg.IPAddress != "10.1.2.5" || cfg.Interface != "wan3" {
+		t.Fatalf("combined override = %q, %q", cfg.IPAddress, cfg.Interface)
+	}
+}

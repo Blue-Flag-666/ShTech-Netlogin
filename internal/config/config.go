@@ -149,17 +149,7 @@ func Load(path string) (Config, error) {
 	firstEnv(&cfg.Username, "SHTU_USERNAME", "EGATE_ID")
 	firstEnv(&cfg.Password, "SHTU_PASSWORD", "EGATE_PASSWORD")
 	firstEnv(&cfg.BaseURL, "SHTU_BASE_URL")
-	envIP := os.Getenv("SHTU_IP")
-	envInterface := os.Getenv("SHTU_INTERFACE")
-	if envIP != "" {
-		cfg.IPAddress = envIP
-	}
-	if envInterface != "" {
-		cfg.Interface = envInterface
-		if envIP == "" {
-			cfg.IPAddress = ""
-		}
-	}
+	cfg.OverrideNetwork(os.Getenv("SHTU_IP"), os.Getenv("SHTU_INTERFACE"))
 	if value := os.Getenv("SHTU_INTERVAL"); value != "" {
 		var err error
 		cfg.Interval, err = time.ParseDuration(value)
@@ -196,6 +186,13 @@ func Load(path string) (Config, error) {
 		return Config{}, errors.New("interval、timeout 和 max_captcha_attempts 必须大于 0")
 	}
 	return cfg, nil
+}
+
+func (c *Config) OverrideNetwork(ip, name string) {
+	ip, name = strings.TrimSpace(ip), strings.TrimSpace(name)
+	if ip != "" || name != "" {
+		c.IPAddress, c.Interface = ip, name
+	}
 }
 
 func (c Config) ValidateCredentials() error {

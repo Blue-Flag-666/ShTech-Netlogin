@@ -38,6 +38,7 @@ shtu-net-login login          检测网络，需要认证时登录（默认命�
 shtu-net-login watch          持续监测，掉线后自动登录
 shtu-net-login sample-config  输出配置示例
 shtu-net-login version        输出版本
+shtu-net-login help           显示命令和选项帮助，也可用 -h 或 --help
 ```
 
 `online` 表示网络已连通；`captive` 表示发现认证门户。检测失败时会输出错误信息。
@@ -57,14 +58,25 @@ shtu-net-login version        输出版本
 
 默认先尝试一次无验证码登录；若门户不接受，就改用本地验证码识别。密码错误或账号锁定会立即停止，避免重复提交。将 `fast_login` 设为 `false` 可跳过首次快速尝试。
 
-如果 VPN、容器或多块网卡使自动选址出错，可指定校园网 `10.x` 地址或网卡。例如：
+### 多网卡与多 WAN
+
+默认分别检查所有已启用网卡上的 `10.x` IPv4 地址。每个出口独立显示状态、探测门户和登录，一路已连通时也会检查其他出口。`watch` 每轮重新读取网卡和地址，可跟随 DHCP 地址变化及接口重连。本机没有这类地址时，使用系统默认出口检测门户。
+
+如果 VPN、容器或其他内网也使用 `10.x`，可指定校园网出口：
 
 ```sh
+shtu-net-login status
 shtu-net-login login --ip 10.19.123.45
 shtu-net-login watch --interface ens192
+shtu-net-login watch --interface eth1 --ip 10.19.123.45
 ```
 
-显式 `ip` 优先于 `interface`；两者都未设置时，先使用门户返回的地址，再自动查找本机 `10.x` 地址。选项须写在命令之后。
+- `--interface` 使用系统网卡名，并检查该接口上的所有校园网地址。Linux/OpenWrt 可用 `ip -4 addr` 查看实际持有地址的设备名，Windows 可用 `Get-NetIPConfiguration` 查看 `InterfaceAlias`，macOS 可用 `ifconfig`。
+- `--ip` 要求该地址已配置在本机启用的网卡上。两项一起设置时，地址必须属于指定接口。若多个接口使用同一个地址，请同时指定接口。
+- 绑定出口后，连通性探测、门户请求、验证码和登录都通过该 IPv4 地址和接口直连，并使用独立的 Cookie 会话。门户返回的客户端地址与绑定地址不一致时，会继续探测或尝试通过该出口直接发现门户。
+- 多 WAN 路由器需要为各出口配置到探测站点和校园网门户的路由。程序使用系统 DNS 和现有路由规则。旧版 Linux 内核可能要求 `CAP_NET_RAW` 才能绑定接口。
+
+命令行、环境变量、配置文件依次覆盖。只要较高优先级设置了其中一项，该层提供的 `ip` 和 `interface` 就一起取代较低层的值。
 
 | 选项 | 用途 |
 | --- | --- |

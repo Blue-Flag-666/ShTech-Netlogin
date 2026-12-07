@@ -10,10 +10,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"net/netip"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Blue-Flag-666/ShTech-Netlogin/internal/config"
@@ -52,10 +54,30 @@ type OCR interface {
 	Recognize([]byte) (string, error)
 }
 
-type Authenticator struct {
+type session struct {
 	cfg    config.Config
 	client *http.Client
 	ocr    OCR
+	target target
+}
+
+type Result struct {
+	State  State
+	Params PortalParams
+	Err    error
+	target target
+	auth   *session
+}
+
+func (r Result) Target() string { return r.target.String() }
+func (r Result) Bound() bool    { return r.target.ip.IsValid() }
+
+func (r Result) Login(ctx context.Context) error {
+	if r.auth == nil {
+		return errors.New("当前出口未发现校园网认证门户")
+	}
+	defer r.auth.client.CloseIdleConnections()
+	return r.auth.Login(ctx, r.Params)
 }
 
 type PermanentError struct{ Err error }
@@ -63,30 +85,80 @@ type PermanentError struct{ Err error }
 func (e *PermanentError) Error() string { return e.Err.Error() }
 func (e *PermanentError) Unwrap() error { return e.Err }
 
-func New(cfg config.Config, ocr OCR) (*Authenticator, error) {
+// Scan refreshes the local addresses and probes each selected source independently.
+// Captive results retain the HTTP session used to discover their portal.
+func Scan(ctx context.Context, cfg config.Config, ocr OCR) ([]Result, error) {
+	targets, err := targetsFor(cfg.IPAddress, cfg.Interface)
+	if err != nil {
+		return nil, err
+	}
+	return scan(ctx, cfg, ocr, targets), nil
+}
+
+func scan(ctx context.Context, cfg config.Config, ocr OCR, targets []target) []Result {
+	results := make([]Result, len(targets))
+	var checks sync.WaitGroup
+	for i, t := range targets {
+		checks.Go(func() {
+			result := Result{target: t}
+			a, err := newSession(cfg, ocr, t)
+			if err != nil {
+				result.Err = err
+			} else {
+				defer a.client.CloseIdleConnections()
+				result.State, result.Params, result.Err = a.Check(ctx)
+				if result.State == Captive {
+					result.auth = a
+				}
+			}
+			results[i] = result
+		})
+	}
+	checks.Wait()
+	return results
+}
+
+func newSession(cfg config.Config, ocr OCR, t target) (*session, error) {
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		return nil, err
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: cfg.Insecure} //nolint:gosec -- explicit opt-in compatibility switch
-	return &Authenticator{
+	if t.ip.IsValid() {
+		// A proxy would perform the probe from its own egress.
+		transport.Proxy = nil
+		dialer := net.Dialer{
+			Timeout:   cfg.Timeout,
+			KeepAlive: 30 * time.Second,
+			LocalAddr: &net.TCPAddr{IP: t.ip.AsSlice()},
+			Control: func(_, _ string, conn syscall.RawConn) error {
+				var bindErr error
+				if err := conn.Control(func(fd uintptr) {
+					bindErr = bindInterface(fd, t)
+				}); err != nil {
+					return err
+				}
+				if bindErr != nil {
+					return fmt.Errorf("绑定网络接口 %q: %w", t.iface.Name, bindErr)
+				}
+				return nil
+			},
+		}
+		transport.DialContext = func(ctx context.Context, _, address string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "tcp4", address)
+		}
+	}
+	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
+	return &session{
 		cfg:    cfg,
 		ocr:    ocr,
 		client: &http.Client{Timeout: cfg.Timeout, Jar: jar, Transport: transport},
+		target: t,
 	}, nil
 }
 
-func (a *Authenticator) Check(ctx context.Context) (State, PortalParams, error) {
-	var selectedAddresses []string
-	explicitSelection := a.cfg.IPAddress != "" || a.cfg.Interface != ""
-	if explicitSelection {
-		var err error
-		selectedAddresses, _, err = a.campusIPv4Addresses()
-		if err != nil {
-			return Offline, PortalParams{}, err
-		}
-	}
+func (a *session) Check(ctx context.Context) (State, PortalParams, error) {
 	var errs []error
 	for _, probe := range a.cfg.Probes {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, probe.URL, nil)
@@ -107,8 +179,9 @@ func (a *Authenticator) Check(ctx context.Context) (State, PortalParams, error) 
 		}
 
 		if params, ok := parsePortalURL(resp.Request.URL); ok {
-			if explicitSelection {
-				params.IPAddress = selectRedirectAddress(params.IPAddress, selectedAddresses)
+			if err := a.checkPortalAddress(params); err != nil {
+				errs = append(errs, err)
+				continue
 			}
 			return Captive, params, nil
 		}
@@ -118,11 +191,16 @@ func (a *Authenticator) Check(ctx context.Context) (State, PortalParams, error) 
 		errs = append(errs, fmt.Errorf("%s 返回 HTTP %d，最终地址 %s", probe.URL, resp.StatusCode, resp.Request.URL.Redacted()))
 	}
 
-	params, err := a.discoverDirect(ctx)
-	if err == nil {
-		return Captive, params, nil
+	if a.target.ip.IsValid() {
+		params, err := a.discoverDirect(ctx)
+		if err == nil {
+			return Captive, params, nil
+		}
+		errs = append(errs, err)
 	}
-	errs = append(errs, err)
+	if len(errs) == 0 {
+		return Offline, PortalParams{}, errors.New("未配置连通性探测地址")
+	}
 	return Offline, PortalParams{}, errors.Join(errs...)
 }
 
@@ -135,90 +213,41 @@ func parsePortalURL(u *url.URL) (PortalParams, bool) {
 	return params, params.PushPageID != "" && params.IPAddress != ""
 }
 
-func (a *Authenticator) discoverDirect(ctx context.Context) (PortalParams, error) {
-	addresses, _, err := a.campusIPv4Addresses()
+func (a *session) discoverDirect(ctx context.Context) (PortalParams, error) {
+	u := a.cfg.BaseURL + "/portal?uaddress=" + url.QueryEscape(a.target.ip.String()) + "&ac-ip=0"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return PortalParams{}, err
 	}
-	var errs []error
-	for _, address := range addresses {
-		u := a.cfg.BaseURL + "/portal?uaddress=" + url.QueryEscape(address) + "&ac-ip=0"
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-		if err != nil {
-			continue
-		}
-		resp, err := a.client.Do(req)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBytes))
-		resp.Body.Close()
-		if params, ok := parsePortalURL(resp.Request.URL); ok {
-			return params, nil
-		}
-	}
-	if len(addresses) == 0 {
-		return PortalParams{}, errors.New("没有找到校园网 10.x IPv4 地址")
-	}
-	return PortalParams{}, fmt.Errorf("无法从门户发现认证参数: %w", errors.Join(errs...))
-}
-
-func (a *Authenticator) campusIPv4Addresses() ([]string, bool, error) {
-	if a.cfg.IPAddress != "" {
-		ip := net.ParseIP(a.cfg.IPAddress)
-		if !isCampusIPv4(ip) {
-			return nil, true, fmt.Errorf("--ip 必须是 10.0.0.0/8 内的 IPv4 地址: %q", a.cfg.IPAddress)
-		}
-		return []string{ip.String()}, true, nil
-	}
-
-	var addrs []net.Addr
-	var err error
-	if a.cfg.Interface != "" {
-		iface, lookupErr := net.InterfaceByName(a.cfg.Interface)
-		if lookupErr != nil {
-			return nil, true, fmt.Errorf("查找网络接口 %q: %w", a.cfg.Interface, lookupErr)
-		}
-		if iface.Flags&net.FlagUp == 0 {
-			return nil, true, fmt.Errorf("网络接口 %q 未启用", a.cfg.Interface)
-		}
-		addrs, err = iface.Addrs()
-	} else {
-		addrs, err = net.InterfaceAddrs()
-	}
+	resp, err := a.client.Do(req)
 	if err != nil {
-		return nil, a.cfg.Interface != "", err
+		return PortalParams{}, fmt.Errorf("连接认证门户: %w", err)
 	}
-	var result []string
-	for _, addr := range addrs {
-		ip, _, err := net.ParseCIDR(addr.String())
-		if err == nil && isCampusIPv4(ip) {
-			result = append(result, ip.String())
+	defer resp.Body.Close()
+	io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBytes))
+	if params, ok := parsePortalURL(resp.Request.URL); ok {
+		if err := a.checkPortalAddress(params); err != nil {
+			return PortalParams{}, err
+		}
+		return params, nil
+	}
+	return PortalParams{}, fmt.Errorf("认证门户未返回登录参数 (HTTP %d)", resp.StatusCode)
+}
+
+func (a *session) checkPortalAddress(params PortalParams) error {
+	if a.target.ip.IsValid() {
+		address, err := netip.ParseAddr(params.IPAddress)
+		if err != nil || address.Unmap() != a.target.ip {
+			return fmt.Errorf("门户返回的客户端地址 %q 与绑定地址 %s 不一致", params.IPAddress, a.target.ip)
 		}
 	}
-	sort.Strings(result)
-	if a.cfg.Interface != "" && len(result) == 0 {
-		return nil, true, fmt.Errorf("网络接口 %q 没有 10.0.0.0/8 IPv4 地址", a.cfg.Interface)
+	return nil
+}
+
+func (a *session) Login(ctx context.Context, params PortalParams) error {
+	if err := a.checkPortalAddress(params); err != nil {
+		return err
 	}
-	return result, a.cfg.Interface != "", nil
-}
-
-func isCampusIPv4(ip net.IP) bool {
-	ipv4 := ip.To4()
-	return ipv4 != nil && ipv4[0] == 10
-}
-
-func selectRedirectAddress(redirected string, selected []string) string {
-	for _, address := range selected {
-		if address == redirected {
-			return address
-		}
-	}
-	return selected[0]
-}
-
-func (a *Authenticator) Login(ctx context.Context, params PortalParams) error {
 	if a.cfg.FastLogin {
 		result, err := a.submitFast(ctx, params)
 		if err == nil {
@@ -285,7 +314,7 @@ func permanentLoginError(result authResult) error {
 	}
 }
 
-func (a *Authenticator) fetchCaptcha(ctx context.Context, params PortalParams) ([]byte, error) {
+func (a *session) fetchCaptcha(ctx context.Context, params PortalParams) ([]byte, error) {
 	q := url.Values{"uaddress": {params.IPAddress}, "date": {strconv.FormatInt(time.Now().UnixMilli(), 10)}}
 	if params.ACIP != "" {
 		q.Set("acip", params.ACIP)
@@ -315,7 +344,7 @@ type authResult struct {
 	Data      map[string]any `json:"data"`
 }
 
-func (a *Authenticator) submitFast(ctx context.Context, p PortalParams) (authResult, error) {
+func (a *session) submitFast(ctx context.Context, p PortalParams) (authResult, error) {
 	form := url.Values{
 		"userName": {a.cfg.Username},
 		"userPass": {a.cfg.Password},
@@ -326,7 +355,7 @@ func (a *Authenticator) submitFast(ctx context.Context, p PortalParams) (authRes
 	return a.submitForm(ctx, form)
 }
 
-func (a *Authenticator) submit(ctx context.Context, p PortalParams, code string) (authResult, error) {
+func (a *session) submit(ctx context.Context, p PortalParams, code string) (authResult, error) {
 	form := url.Values{
 		"pushPageId": {p.PushPageID}, "userPass": {a.cfg.Password}, "authType": {"1"},
 		"ssid": {p.SSID}, "uaddress": {p.IPAddress}, "umac": {p.UMAC}, "acip": {p.ACIP},
@@ -338,7 +367,7 @@ func (a *Authenticator) submit(ctx context.Context, p PortalParams, code string)
 	return a.submitForm(ctx, form)
 }
 
-func (a *Authenticator) submitForm(ctx context.Context, form url.Values) (authResult, error) {
+func (a *session) submitForm(ctx context.Context, form url.Values) (authResult, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.BaseURL+"/portalauth/login", strings.NewReader(form.Encode()))
 	if err != nil {
 		return authResult{}, err
